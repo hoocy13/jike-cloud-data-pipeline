@@ -49,7 +49,25 @@ def sh(command: str) -> str:
     return f"set -e\ncd {WORKDIR}\n{command}"
 
 
+PLATFORM_STOCK_TASK = TaskSpec(
+    "platform_stock_analysis", "抖音直营仓在仓库存货值导入",
+    '''set -eu
+day=$(TZ=Asia/Shanghai date -d yesterday +%F)
+file="/opt/soft/platform-stock-analysis-inbox/$day.xlsx"
+if [ ! -f "$file" ]; then
+    echo "[SKIP] Missing direct warehouse stock analysis export for $day"
+    exit 0
+fi
+cd /opt/jiajieco-bi/backend
+export PLATFORM_STOCK_ANALYSIS_DIR=/opt/soft/platform-stock-analysis
+python3 -m app.services.platform_stock_analysis "$file" --direct-warehouse --expected-date "$day" --expected-days 4
+''',
+    "按统计日期导入抖音直营仓总库存货值，缺报表时记录跳过", 10, 0,
+)
+
 DAILY_TASKS = (
+    PLATFORM_STOCK_TASK,
+    TaskSpec("direct_inventory", "抖音货品库存全量同步", sh("python3 scripts/抖音直营仓库存_web.py"), "校验全量导出并原子替换最新 ODS 库存，按仓分组查询", 15),
     TaskSpec("preflight", "登录态与文件预检", sh("python3 scripts/吉客云同步预检.py"), "检查全部日常 cURL 的登录态和销售 commonVerify", 10, 0),
     TaskSpec("sales", "销售单查询_滚动30天", sh("python3 scripts/销售单查询_web.py --curl curl/销售单查询_curl.txt --lookback-days 30 --window-hours 720 --timeout 1800 --interval 5"), "滚动刷新最近30天销售主单", 180),
     TaskSpec("detail", "销售单明细账_滚动30天", sh("python3 scripts/销售单明细账_web.py --curl curl/销售单明细账_curl.txt --lookback-days 30 --window-hours 720 --timeout 1800 --interval 5"), "滚动刷新最近30天销售明细", 180),
@@ -72,6 +90,7 @@ DAILY_TASKS = (
 )
 
 DAILY_EDGES = (
+    ("purchase", "platform_stock_analysis"), ("purchase", "direct_inventory"),
     ("preflight", "sales"), ("preflight", "detail"), ("preflight", "inbound"), ("preflight", "channels"), ("preflight", "reserve"),
     ("channels", "stock_total"), ("stock_total", "stock_warehouse"), ("stock_warehouse", "stock_batch"),
     ("sales", "fulfill"),
@@ -100,6 +119,8 @@ WEEKLY_TASKS = (
 # 每日流程使用从左到右的阶段布局。并行采集各占一条泳道，避免默认网格
 # 将有依赖关系的节点按声明顺序换行后产生大量交叉连线。
 DAILY_LOCATIONS = {
+    "platform_stock_analysis": (1650, 700),
+    "direct_inventory": (1650, 550),
     "preflight": (120, 400),
     "sales": (400, 100),
     "detail": (650, 250),

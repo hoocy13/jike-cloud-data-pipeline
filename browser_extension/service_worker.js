@@ -4,6 +4,7 @@ import { createSingleFlight } from "./single_flight.js";
 
 const API = "http://127.0.0.1:18765/capture";
 const pending = new Map();
+const inventoryOrigin = "https://bscm.jinritemai.com";
 const attachedTabs = new Set();
 
 async function isPaused(tabId) {
@@ -78,8 +79,36 @@ function scheduleReconcile() {
   return reconcileQueue;
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
+    if (["stockAnalysisClaim", "stockAnalysisExporting", "stockAnalysisFailed"].includes(message.action)) {
+      if (sender.frameId !== 0 || !sender.tab?.id
+          || sender.url?.split("?")[0] !== inventoryOrigin + "/views/micro/supplier/stock-analysis") {
+        sendResponse({ ok: false });
+        return;
+      }
+      const { stockAnalysis } = await chrome.storage.local.get("stockAnalysis");
+      if (message.action === "stockAnalysisClaim") {
+        const run = stockAnalysis?.end !== message.end || stockAnalysis.state === "failed"
+          || (stockAnalysis.state !== "complete" && Date.now() - stockAnalysis.started > 180000);
+        if (run) {
+          await chrome.storage.local.set({ stockAnalysis: {
+            end: message.end, tabId: sender.tab.id, started: Date.now(), state: "preparing"
+          } });
+        }
+        sendResponse({ ok: true, run });
+        return;
+      }
+      if (!stockAnalysis || stockAnalysis.tabId !== sender.tab.id || stockAnalysis.end !== message.end) {
+        sendResponse({ ok: false });
+        return;
+      }
+      stockAnalysis.state = message.action === "stockAnalysisExporting" ? "exporting" : "failed";
+      await chrome.storage.local.set({ stockAnalysis });
+      if (stockAnalysis.state === "failed") await setStatus(sender.tab.id, message.error, "#b91c1c");
+      sendResponse({ ok: true });
+      return;
+    }
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.id) throw new Error("没有活动标签页");
     if (message.action === "toggle") {
@@ -94,6 +123,28 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     sendResponse({ ok: true, listening: await isAttached(tab.id) });
   })().catch(error => sendResponse({ ok: false, error: error.message }));
   return true;
+});
+
+chrome.downloads.onChanged.addListener(async ({ id, state }) => {
+  if (state?.current !== "complete") return;
+  const { stockAnalysis } = await chrome.storage.local.get("stockAnalysis");
+  if (stockAnalysis?.state !== "exporting") return;
+  const [download] = await chrome.downloads.search({ id });
+  if (!download || new Date(download.startTime).getTime() < stockAnalysis.started
+      || !/库存概况-货品库存详情导出_.*\.xlsx$/i.test(download.filename)) return;
+  try {
+    const response = await fetch("http://127.0.0.1:18765/capture/stock-analysis", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: download.filename, end: stockAnalysis.end })
+    });
+    if (!response.ok) throw new Error("库存报表未通过校验或交接失败");
+    stockAnalysis.state = "complete";
+    await setStatus(stockAnalysis.tabId, "库存报表已交付", "#15803d");
+  } catch (error) {
+    stockAnalysis.state = "failed";
+    await setStatus(stockAnalysis.tabId, error.message, "#b91c1c");
+  }
+  await chrome.storage.local.set({ stockAnalysis });
 });
 
 chrome.debugger.onDetach.addListener(({ tabId }) => {

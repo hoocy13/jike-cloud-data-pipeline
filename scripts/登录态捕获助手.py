@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from sync_curl_auth import load_source_auth_text, parse_curl_text, read_clipboard
 
@@ -67,6 +67,13 @@ ROUTES = (
         "进口超市上海仓_货权转移采购单导出_curl.txt",
         "bscm",
     ),
+    CaptureRoute(
+        "BSCM全量货品库存导出",
+        "bscm.jinritemai.com",
+        "/api/inventory/supplier/gei/generalExport",
+        "抖音全量库存导出_curl.txt",
+        "bscm_inventory",
+    ),
 )
 
 
@@ -85,6 +92,27 @@ def identify_capture(raw: str) -> tuple[CaptureRoute, dict]:
     )
     if route is None:
         raise ValueError("不是当前助手支持的吉客云/BSCM目标接口")
+    if not info["cookie"]:
+        raise ValueError(f"{route.name} cURL 缺少 Cookie")
+    if route.system == "jackyun":
+        auth = load_source_auth_text(raw)
+        if not auth.get("commonVerify"):
+            raise ValueError("吉客云 startExcelExport 缺少 commonVerify，请先完成微信公众号验证")
+    if route.system == "bscm_inventory":
+        query = parse_qs(parsed.query)
+        try:
+            filters = json.loads(query.get("queryParams", [""])[0])
+        except ValueError:
+            filters = None
+        if (
+            parsed.scheme != "https"
+            or parsed.path != route.endpoint
+            or query.get("bizType") != ["ScmInventory"]
+            or query.get("bizSubType") != ["SelfCargoInventory"]
+            or not isinstance(filters, dict)
+            or filters.keys() - {"page", "pageSize"}
+        ):
+            raise ValueError("全量库存导出必须清空筛选条件")
     if not info["cookie"]:
         raise ValueError(f"{route.name} cURL 缺少 Cookie")
     if route.system == "jackyun":
@@ -173,6 +201,27 @@ def process(raw: str, curl_dir: Path, follow_up: bool, verbose: bool) -> None:
         run_follow_up(route, target, curl_dir, verbose)
 
 
+def stage_stock_analysis(payload: dict) -> None:
+    from datetime import date
+
+    report = Path(payload["file"]).resolve(strict=True)
+    downloads = (Path.home() / "Downloads").resolve()
+    if report.parent != downloads or not report.is_file() or report.suffix.lower() != ".xlsx":
+        raise ValueError("报表必须位于本机下载目录")
+    if not report.name.startswith("库存概况-货品库存详情导出_") or report.stat().st_size > 20_000_000:
+        raise ValueError("库存报表文件名或大小不正确")
+    end = date.fromisoformat(payload["end"]).isoformat()
+    backend = Path("D:/code/bi.jiajieco.com/backend")
+    inbox = Path(__file__).resolve().parents[5] / "ds_shared" / "platform-stock-analysis-inbox"
+    completed = subprocess.run(
+        [str(backend / ".venv/Scripts/python.exe"), "-m", "app.jobs.stage_platform_stock_analysis",
+         str(report), str(inbox), end],
+        cwd=backend, capture_output=True, timeout=60, check=False,
+    )
+    if completed.returncode:
+        raise ValueError("库存报表未通过四天完整性校验")
+
+
 class CaptureHttpHandler(BaseHTTPRequestHandler):
     curl_dir = DEFAULT_CURL_DIR
     follow_up = True
@@ -201,7 +250,7 @@ class CaptureHttpHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self) -> None:
-        if self.path != "/capture":
+        if self.path not in ("/capture", "/capture/stock-analysis"):
             self.send_json(404, {"ok": False, "error": "not found"})
             return
         if self.headers.get("origin") != ALLOWED_EXTENSION_ORIGIN:
@@ -212,6 +261,10 @@ class CaptureHttpHandler(BaseHTTPRequestHandler):
             if length <= 0 or length > 2_000_000:
                 raise ValueError("invalid capture size")
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            if self.path == "/capture/stock-analysis":
+                stage_stock_analysis(payload)
+                self.send_json(200, {"ok": True})
+                return
             raw = payload.get("curl", "")
             if not isinstance(raw, str):
                 raise ValueError("curl must be text")

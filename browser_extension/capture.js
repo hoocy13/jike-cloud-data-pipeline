@@ -7,6 +7,21 @@ export const TARGETS = [
 
 export function classifyUrl(rawUrl) {
   const url = new URL(rawUrl);
+  const inventoryEndpoint = "/api/inventory/supplier/gei/generalExport";
+  if (url.origin === "https://bscm.jinritemai.com" && url.pathname === inventoryEndpoint) {
+    try {
+      const filters = JSON.parse(url.searchParams.get("queryParams"));
+      if (url.searchParams.get("bizType") === "ScmInventory"
+        && url.searchParams.get("bizSubType") === "SelfCargoInventory"
+        && filters && typeof filters === "object" && !Array.isArray(filters)
+        && Object.keys(filters).every(key => key === "page" || key === "pageSize")) {
+        return { endpoint: inventoryEndpoint, name: "BSCM全量货品库存导出" };
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
   const match = TARGETS.find(([origin, endpoint]) => url.origin === origin && url.pathname.includes(endpoint));
   return match ? { endpoint: match[1], name: match[2] } : null;
 }
